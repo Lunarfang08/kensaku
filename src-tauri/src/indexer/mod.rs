@@ -1482,18 +1482,12 @@ impl IndexerManager {
             // `cannot start a transaction within a transaction`. On rollback,
             // reload the live stores from committed SQLite rows so subsequent
             // unchanged scans do not skip files whose DB writes were undone.
-            let final_commit_ok = match metadata.read().db() {
-                Some(db) => {
-                    match Self::finish_crawl_transaction(&db, 3, Duration::from_millis(100)) {
-                        Ok(()) => true,
-                        Err(_) => {
-                            Self::reconcile_live_stores_after_rollback(&metadata, &unit_store, &db);
-                            false
-                        }
-                    }
-                }
-                None => true,
-            };
+            let final_commit_ok = Self::commit_or_reconcile_crawl(
+                &metadata,
+                &unit_store,
+                3,
+                Duration::from_millis(100),
+            );
 
             // A configured root that cannot be read (unplugged external drive,
             // unmounted network share) is not "everything was deleted": keep
@@ -2403,6 +2397,29 @@ impl IndexerManager {
         Err(last_err)
     }
 
+    /// Commits the crawl's SQLite transaction and reconciles both live stores
+    /// from committed rows if all commit retries fail.
+    fn commit_or_reconcile_crawl(
+        metadata: &Arc<RwLock<MetadataStore>>,
+        unit_store: &Arc<RwLock<UnitStore>>,
+        max_attempts: usize,
+        retry_delay: Duration,
+    ) -> bool {
+        // Clone the DB handle in its own statement so the `metadata` read
+        // guard is dropped before rollback recovery takes `metadata.write()`.
+        let db = metadata.read().db();
+        let Some(db) = db else {
+            return true;
+        };
+        match Self::finish_crawl_transaction(&db, max_attempts, retry_delay) {
+            Ok(()) => true,
+            Err(_) => {
+                Self::reconcile_live_stores_after_rollback(metadata, unit_store, &db);
+                false
+            }
+        }
+    }
+
     /// Restores the in-memory `MetadataStore` and `UnitStore` from committed
     /// SQLite rows after a failed final crawl commit is rolled back.
     ///
@@ -3065,15 +3082,22 @@ mod tests {
         assert!(metadata.read().get(&new_file.path).is_some());
         assert_eq!(unit_store.read().len(), 2);
 
-        // Force the final commit to fail and roll back, then reconcile live stores.
+        // Force the final commit to fail and roll back through the exact crawl
+        // helper so acquiring `metadata.write()` during recovery cannot
+        // deadlock against a lingering `metadata.read()` guard.
         let reader = rusqlite::Connection::open(dir.join("metadata.db")).unwrap();
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM nodes;")
             .unwrap();
         assert!(
-            IndexerManager::finish_crawl_transaction(&db, 2, Duration::from_millis(5)).is_err()
+            !IndexerManager::commit_or_reconcile_crawl(
+                &metadata,
+                &unit_store,
+                2,
+                Duration::from_millis(5),
+            ),
+            "COMMIT must fail while another connection holds a SHARED lock"
         );
-        IndexerManager::reconcile_live_stores_after_rollback(&metadata, &unit_store, &db);
 
         // Rolled-back file and unit must be absent from both live stores so an
         // unchanged subsequent scan does not skip `new.txt`.
